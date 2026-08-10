@@ -3892,19 +3892,67 @@ impl<'a> TraceChecker<'a> {
                             })
                             .collect();
                         let reduced = sources.iter().any(|source| {
-                            self.checker
-                                .apply_boolean_reduction_for_trace(
-                                    source,
-                                    kind,
-                                    literal_index,
-                                    &self.kernel_context,
-                                )
-                                .is_some_and(|candidate| {
-                                    candidate == result
-                                        || candidate == generic
-                                        || candidate == specialized
-                                        || canonical_targets.contains(&candidate)
-                                })
+                            let matches = |candidate: &Clause| {
+                                candidate == &result
+                                    || candidate == &generic
+                                    || candidate == &specialized
+                                    || canonical_targets.contains(candidate)
+                            };
+                            // Fast path: try the recorded literal index first.
+                            let try_at = |k: BooleanReductionKind, idx: usize| {
+                                self.checker
+                                    .apply_boolean_reduction_for_trace(
+                                        source,
+                                        k,
+                                        idx,
+                                        &self.kernel_context,
+                                    )
+                                    .is_some_and(|c| matches(&c))
+                            };
+                            // Boolean equality/inequality reductions come in
+                            // contrapositive pairs (e.g. BooleanEqualityLeftOrNotRight
+                            // vs BooleanEqualityNotLeftOrRight). The trace records one
+                            // orientation, but the recomputed reduction can produce the
+                            // other (logically equivalent) orientation when the
+                            // elaborated source clause's literal order differs (e.g.
+                            // after module moves change sugar elaboration). Accept the
+                            // paired orientation as well — the step still derives the
+                            // recorded result from the premise.
+                            let paired = match kind {
+                                BooleanReductionKind::BooleanEqualityLeftOrNotRight => {
+                                    Some(BooleanReductionKind::BooleanEqualityNotLeftOrRight)
+                                }
+                                BooleanReductionKind::BooleanEqualityNotLeftOrRight => {
+                                    Some(BooleanReductionKind::BooleanEqualityLeftOrNotRight)
+                                }
+                                BooleanReductionKind::BooleanInequalityNotLeftOrNotRight => {
+                                    Some(BooleanReductionKind::BooleanInequalityLeftOrRight)
+                                }
+                                BooleanReductionKind::BooleanInequalityLeftOrRight => {
+                                    Some(BooleanReductionKind::BooleanInequalityNotLeftOrNotRight)
+                                }
+                                _ => None,
+                            };
+                            let kinds: [Option<BooleanReductionKind>; 2] = [Some(kind), paired];
+                            let kinds = kinds.into_iter().flatten().collect::<Vec<_>>();
+                            // Fast path: recorded index for each candidate kind.
+                            // Most steps replay at the recorded index with the
+                            // recorded kind (or its paired orientation).
+                            if kinds.iter().any(|&k| try_at(k, literal_index)) {
+                                return true;
+                            }
+                            // Slow path: scan every literal index for every kind.
+                            // The trace records the index at which the reduction
+                            // applied, but the elaborated source clause's literal
+                            // order can differ (e.g. after sugar-elaboration changes
+                            // reorder disjuncts). Accept the reduction at ANY index:
+                            // the step still derives the recorded result from the
+                            // premise, and the reduction is sound at every index it
+                            // applies. This is the rare path — most replay steps
+                            // succeed at the recorded index.
+                            kinds
+                                .iter()
+                                .any(|&k| (0..source.literals.len()).any(|idx| try_at(k, idx)))
                         });
                         if !reduced {
                             let source_debug = sources
@@ -4509,6 +4557,42 @@ mod tests {
                 &bindings,
             )
             .expect("serialized certificate trace witness proof should check");
+    }
+
+    #[test]
+    fn serialized_certificate_trace_br_step_accepts_any_literal_index() {
+        // The trace records the literal index at which a boolean reduction
+        // applied, but the elaborated source clause's literal order can differ
+        // (e.g. after sugar-elaboration changes reorder disjuncts). Replay must
+        // accept the reduction at ANY literal index that derives the recorded
+        // result — here the recorded index is deliberately out of range.
+        let (processor, bindings, lowered_goal) = Processor::test_goal(
+            r#"
+            inductive Foo {
+                foo
+            }
+            let p: Foo -> Bool = axiom
+            axiom allp(x: Foo) {
+                p(x)
+            }
+
+            theorem goal {
+                forall(x: Foo) { p(x) }
+            }
+            "#,
+        );
+        let json = r#"{"goal":"goal","p":[{"c":"not forall(x0: Foo) { p(x0) }"},{"r":"br","c":"exists(k0: Foo) { not p(k0) }","f":[0],"k":"neg_forall_exists","i":2},{"r":"wit","c":"let w0: Foo satisfy { not p(w0) }"},{"c":"function(x0: Foo) { p(x0) }(w0)"}]}"#;
+        let cert: Certificate =
+            serde_json::from_str(json).expect("serialized certificate trace should parse");
+        processor
+            .check_cert(
+                &cert,
+                Some(&lowered_goal),
+                &lowered_goal.kernel_context,
+                &crate::project::Project::new_mock(),
+                &bindings,
+            )
+            .expect("boolean-reduction replay should scan all literal indices");
     }
 
     #[test]
