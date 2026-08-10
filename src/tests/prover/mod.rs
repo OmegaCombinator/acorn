@@ -8,3 +8,4 @@ mod normalization_test;
 mod proof_generation_test;
 mod search_test;
 mod typeclasses_test;
+mod replay_divergence;
